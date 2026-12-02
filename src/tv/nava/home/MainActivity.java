@@ -1,7 +1,10 @@
 package tv.nava.home;
 
+import android.accounts.Account;
+import android.accounts.AccountManager;
 import android.animation.ValueAnimator;
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -14,15 +17,23 @@ import android.net.ConnectivityManager;
 import android.net.NetworkCapabilities;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.StatFs;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.animation.PathInterpolator;
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.*;
 
 public final class MainActivity extends Activity {
+    private static final String GOOGLE_ACCOUNT_TYPE = "com.google";
+    private static final int CHOOSE_GOOGLE_ACCOUNT = 1;
     private final List<App> apps = new ArrayList<>();
     private final List<String> favorites = new ArrayList<>();
     private SharedPreferences prefs;
@@ -67,14 +78,15 @@ public final class MainActivity extends Activity {
             }
         }
         sortApps();
-        home.selected = home.clamp(home.selected, apps.size() - 1);
-        home.updateAppScroll(false);
+        home.storeSelected = home.clamp(home.storeSelected, apps.size() - 1);
+        if (home.youtubeAvatar == null) home.googleAccount = connectedGoogleAccount();
+        home.refreshFavorites();
     }
 
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         home.showScreen(0);
-        home.zone = 2;
+        home.focusHome();
         home.invalidate();
     }
 
@@ -84,10 +96,58 @@ public final class MainActivity extends Activity {
                 "com.peacocktv.peacockandroid", "com.cbs.ott", "com.apple.atve.androidtv.appletv",
                 "com.google.android.youtube.tv");
         apps.sort(Comparator.comparingInt((App app) -> {
-            int f = favorites.indexOf(app.pkg);
             int p = preferred.indexOf(app.pkg);
-            return f >= 0 ? f : p >= 0 ? 100 + p : 200;
+            return p >= 0 ? p : preferred.size();
         }).thenComparing(app -> app.label, String.CASE_INSENSITIVE_ORDER));
+    }
+
+    private String connectedGoogleAccount() {
+        String selected = prefs.getString("google_account", "");
+        if (!selected.isEmpty()) {
+            try {
+                for (Account account : AccountManager.get(this).getAccountsByType(GOOGLE_ACCOUNT_TYPE)) {
+                    if (selected.equals(account.name)) return selected;
+                }
+            } catch (SecurityException ignored) { }
+        }
+        return "";
+    }
+
+    private void chooseGoogleAccount() {
+        try {
+            startActivityForResult(AccountManager.newChooseAccountIntent(null, null,
+                    new String[]{GOOGLE_ACCOUNT_TYPE}, "Choose a Google account to display in Nava TV",
+                    null, null, null), CHOOSE_GOOGLE_ACCOUNT);
+        } catch (android.content.ActivityNotFoundException | SecurityException unavailable) {
+            android.widget.Toast.makeText(this, "Google account picker is unavailable on this TV",
+                    android.widget.Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != CHOOSE_GOOGLE_ACCOUNT || resultCode != RESULT_OK || data == null
+                || !GOOGLE_ACCOUNT_TYPE.equals(data.getStringExtra(AccountManager.KEY_ACCOUNT_TYPE))) return;
+        String name = data.getStringExtra(AccountManager.KEY_ACCOUNT_NAME);
+        if (name == null || name.isEmpty()) return;
+        prefs.edit().putString("google_account", name).apply();
+        home.googleAccount = connectedGoogleAccount();
+        home.invalidate();
+    }
+
+    private void showGoogleAccount() {
+        if (home.youtubeAvatar != null) {
+            String note = "The badge doesn't update when you switch profiles.";
+            new AlertDialog.Builder(this).setTitle(home.youtubeProfile)
+                    .setMessage(home.youtubeHandle.isEmpty() ? note : home.youtubeHandle + "\n\n" + note)
+                    .setPositiveButton("OK", null).show();
+        } else if (home.googleAccount.isEmpty()) {
+            chooseGoogleAccount();
+        } else {
+            new AlertDialog.Builder(this).setTitle("Google account").setMessage(home.googleAccount)
+                    .setNegativeButton("Change", (dialog, choice) -> chooseGoogleAccount())
+                    .setPositiveButton("OK", null).show();
+        }
     }
 
     private void open(Intent intent) {
@@ -101,6 +161,9 @@ public final class MainActivity extends Activity {
     private final class Home extends View {
         private static final float APP_PITCH = 117f;
         private static final int APP_SCROLL_DURATION_MS = 160;
+        private static final float BADGE_X = 774, BADGE_Y = 26, BADGE_SIZE = 36;
+        private BitmapShader youtubeAvatar;
+        private String youtubeProfile, youtubeHandle;
         private float appScroll;
         private float appScrollTarget;
         private ValueAnimator appScrollAnimator;
@@ -115,7 +178,7 @@ public final class MainActivity extends Activity {
         private final Typeface regular = Typeface.create("sans-serif", Typeface.NORMAL);
         private final Typeface medium = Typeface.create("sans-serif-medium", Typeface.NORMAL);
         private final Typeface bold = Typeface.create("sans-serif", Typeface.BOLD);
-        private final String[] tabs = {"Home", "Store", "Search", "Settings"};
+        private final String[] tabs = {"Home", "All Apps", "Search", "Settings"};
         private final String[] tiles = {"Wi-Fi", "Region", "Language", "Appearance", "Cursor",
                 "Screensaver", "Playlist", "Sound", "About", "Power"};
         private final Typeface light = Typeface.create("sans-serif-light", Typeface.NORMAL);
@@ -169,17 +232,34 @@ public final class MainActivity extends Activity {
             handler.postDelayed(volumePoll,VOLUME_POLL_MS);
         }
 
-        private final Runnable tick = this::refreshClock;
+        private String ramUsage = "—", storageUsage = "—", googleAccount = "";
+        private final Runnable tick = this::refreshStatus;
 
-        private void refreshClock() {
+        private void refreshStatus() {
+            if (!isAttachedToWindow() || getWindowVisibility() != VISIBLE) return;
+            ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
+            getSystemService(ActivityManager.class).getMemoryInfo(memory);
+            ramUsage = usage(memory.totalMem, memory.availMem);
+            try {
+                StatFs storage = new StatFs(getFilesDir().getPath());
+                storageUsage = usage(storage.getTotalBytes(), storage.getAvailableBytes());
+            } catch (IllegalArgumentException | SecurityException unavailable) {
+                storageUsage = "—";
+            }
             invalidate();
             handler.postDelayed(tick, 15000);
+        }
+
+        private String usage(long total, long available) {
+            if (total <= 0 || available < 0 || available > total) return "—";
+            return String.format(Locale.US, "%.1f / %.1f GB", (total - available) / 1e9, total / 1e9);
         }
         private boolean dark = prefs.getBoolean("dark", false);
         private boolean caps;
         private int regionIndex = prefs.getInt("region", 0);
-        private final String[] regions = {"United States", "United Arab Emirates", "United Kingdom"};
+        private final String[] regions = {"United States", "United Arab Emirates", "United Kingdom", "India (Asia)"};
         private String playlist = prefs.getString("playlist", "");
+        private final List<App> favoriteApps = new ArrayList<>();
         private int selected, zone = 2, nav, action, screen, quick, row = 2, key, result;
         private String query = "";
         private Canvas canvas;
@@ -203,9 +283,29 @@ public final class MainActivity extends Activity {
 
         Home() {
             super(MainActivity.this);
+            loadYoutubeBadge();
             setFocusableInTouchMode(true);
             requestFocus();
             setContentDescription("Nava TV launcher");
+        }
+
+        private void loadYoutubeBadge() {
+            // shortcut: this is a local snapshot; replace the assets if the YouTube profile changes.
+            try (BufferedReader profile = new BufferedReader(new InputStreamReader(
+                         getAssets().open("youtube-profile.txt"), StandardCharsets.UTF_8));
+                 InputStream photo = getAssets().open("youtube-avatar.png")) {
+                String name = profile.readLine();
+                String handle = profile.readLine();
+                Bitmap image = BitmapFactory.decodeStream(photo);
+                if (name == null || name.trim().isEmpty() || image == null) return;
+                youtubeProfile = name.trim();
+                youtubeHandle = handle == null ? "" : handle.trim();
+                youtubeAvatar = new BitmapShader(image, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+                Matrix transform = new Matrix();
+                transform.setScale(BADGE_SIZE / image.getWidth(), BADGE_SIZE / image.getHeight());
+                transform.postTranslate(BADGE_X, BADGE_Y);
+                youtubeAvatar.setLocalMatrix(transform);
+            } catch (IOException ignored) { }
         }
 
         @Override protected void onAttachedToWindow() {
@@ -216,6 +316,8 @@ public final class MainActivity extends Activity {
 
         @Override protected void onWindowVisibilityChanged(int visibility) {
             super.onWindowVisibilityChanged(visibility);
+            handler.removeCallbacks(tick);
+            if (visibility == VISIBLE) handler.post(tick);
             watchVolume();
         }
 
@@ -291,7 +393,7 @@ public final class MainActivity extends Activity {
             focus(bounds.left, bounds.top, bounds.width(), bounds.height(), radius);
         }
 
-        private App current() { return apps.isEmpty() ? null : apps.get(Math.min(selected, apps.size()-1)); }
+        private App current() { return favoriteApps.isEmpty() ? null : favoriteApps.get(selected); }
         private String clock(String pattern) {
             return new SimpleDateFormat(pattern, Locale.US).format(new Date());
         }
@@ -305,7 +407,7 @@ public final class MainActivity extends Activity {
             target.scale(scale, scale);
             target.clipRect(0, 0, 1100, 619);
             if (screen == 1 && android.os.Build.VERSION.SDK_INT >= 31 && canvas.isHardwareAccelerated()) {
-                int frameKey = Objects.hash(selected, dark, favorites, regionIndex, apps.size());
+                int frameKey = Objects.hash(selected, dark, favoriteApps, regionIndex);
                 if (blurred == null || blurKey != frameKey) {
                     blurred = new RenderNode("Search backdrop");
                     blurred.setPosition(0, 0, 1100, 619);
@@ -317,7 +419,7 @@ public final class MainActivity extends Activity {
                     blurKey = frameKey;
                 }
                 canvas.drawRenderNode(blurred);
-            } else if (screen != 4) {
+            } else if (screen != 3 && screen != 4) {
                 drawHome();
             }
             float entrance = progress(screenStarted, 190);
@@ -477,8 +579,9 @@ public final class MainActivity extends Activity {
             rect(371,26,358,36,18,Color.WHITE);
             paint.setShader(null);
             outline(371,26,358,36,18,color(dark ? "#557F8BC5" : "#B0FFFFFF"),1);
-            if (zone==0 && screen==0) {
-                RectF active = movingFocus(0,375 + nav*87,30,84,28);
+            int focusedTab = zone==0 && screen==0 && nav < tabs.length ? nav : -1;
+            if (focusedTab >= 0) {
+                RectF active = movingFocus(0,375 + focusedTab*87,30,84,28);
                 rect(active.left,active.top,active.width(),active.height(),14,
                         color(dark ? "#74606B9C" : "#AFFAFAFF"));
                 outline(active.left,active.top,active.width(),active.height(),14,
@@ -488,7 +591,7 @@ public final class MainActivity extends Activity {
             }
             for (int i=0; i<tabs.length; i++) {
                 float midpoint = 417+i*87;
-                int ink = i==(zone==0 && screen==0 ? nav : 0) ? fg() : secondary();
+                int ink = i==Math.max(0, focusedTab) ? fg() : secondary();
                 paint.setTypeface(medium);
                 paint.setTextSize(12);
                 float labelX = midpoint - (paint.measureText(tabs[i])+16)/2 + 16;
@@ -530,11 +633,49 @@ public final class MainActivity extends Activity {
             canvas.restore();
         }
 
+        private void drawAccountBadge() {
+            float radius = BADGE_SIZE / 2;
+            boolean hasPicture = youtubeAvatar != null;
+            paint.setShader(youtubeAvatar);
+            rect(BADGE_X,BADGE_Y,BADGE_SIZE,BADGE_SIZE,radius,
+                    hasPicture ? Color.WHITE : color(dark ? "#4A538F" : "#444EC3"));
+            paint.setShader(null);
+            if (!hasPicture) {
+                String initial = googleAccount.isEmpty() ? "G"
+                        : new String(Character.toChars(Character.toUpperCase(googleAccount.codePointAt(0))));
+                center(initial,BADGE_X+radius,51,20,Color.WHITE,bold);
+            }
+            boolean focused = zone==0 && screen==0 && nav==tabs.length;
+            if (focused) focus(BADGE_X,BADGE_Y,BADGE_SIZE,BADGE_SIZE,radius);
+            if (screen==0 && (hasPicture || focused)) {
+                center(hasPicture ? youtubeProfile : "Google account",BADGE_X+radius,78,11,secondary(),medium);
+            }
+        }
+
+        private void drawUsageIcon(float x, float y, boolean ram) {
+            outline(x, y, 14, 10, 2, secondary(), 1.25f);
+            if (ram) {
+                for (int pin = 3; pin <= 11; pin += 4) {
+                    canvas.drawLine(x + pin, y - 2, x + pin, y, paint);
+                    canvas.drawLine(x + pin, y + 10, x + pin, y + 12, paint);
+                }
+                outline(x + 4, y + 3, 6, 4, 1, secondary(), 1.25f);
+            } else {
+                canvas.drawLine(x + 1, y + 6, x + 13, y + 6, paint);
+                canvas.drawCircle(x + 11, y + 8, .85f, paint);
+            }
+        }
+
         private void drawHome() {
             background();
-            text("⌁  " + clock("EEE, MMM d"), 908, 48, 11, secondary(), medium);
-            text(clock("HH:mm"), 997, 49, 14, fg(), medium);
+            drawUsageIcon(69, 27, true);
+            text("RAM  " + ramUsage, 90, 37, 13, fg(), medium);
+            drawUsageIcon(69, 45, false);
+            text("Storage  " + storageUsage, 90, 55, 13, fg(), medium);
+            text("⌁  " + clock("EEE, MMM d"), 850, 51, 18, secondary(), medium);
+            text(clock("HH:mm"), 986, 51, 28, fg(), medium);
             drawNavigation();
+            drawAccountBadge();
             App app = current();
             if (app != null) {
                 if (heroApp == null || !heroApp.pkg.equals(app.pkg)) {
@@ -546,25 +687,27 @@ public final class MainActivity extends Activity {
                 if (reveal < 1) drawHero(outgoingHero, 1-reveal, -7*reveal);
                 drawHero(app, reveal, 9*(1-reveal));
                 button("▸  Open", 69, 286, 87, 37, true, zone==1 && action==0);
-                button(favorites.contains(app.pkg) ? "★  Remove favorite" : "☆  Add to favorites",
-                        166, 286, 151, 37, false, zone==1 && action==1);
-
+                button("★  Remove favorite", 166, 286, 151, 37, false, zone==1 && action==1);
+            } else {
+                text("No favorites yet", 69, 188, 36, fg(), bold);
+                text("Pick an app in All Apps and choose Add to favorites.", 69, 225, 16, secondary(), regular);
             }
-            text("Apps", 69, 384, 16, fg(), bold);
-            text(regions[regionIndex], 115, 384, 11, secondary(), regular);
+            text("Favorites", 69, 384, 16, fg(), bold);
+            text(regions[regionIndex], 157, 384, 11, secondary(), regular);
             canvas.save();
             canvas.clipRect(0, 389, 1100, 536);
-            RectF appFocus = zone==2 && screen==0 && !apps.isEmpty()
+            RectF appFocus = zone==2 && screen==0 && !favoriteApps.isEmpty()
                     ? movingFocus(2, 64 + selected*APP_PITCH, 394, 108, 108) : null;
             int first = Math.max(0, (int) (appScroll / APP_PITCH) - 1);
-            for (int i = first; i < Math.min(apps.size(), first + 11); i++) {
+            for (int i = first; i < Math.min(favoriteApps.size(), first + 11); i++) {
                 float x = 69 + i * APP_PITCH - appScroll;
                 float distance = appFocus == null ? APP_PITCH : Math.abs(64 + i*APP_PITCH - appFocus.left);
                 float emphasis = Math.max(0, 1 - distance / APP_PITCH);
                 float size = 98 + 10 * emphasis;
                 float inset = (98-size)/2f;
-                drawIcon(apps.get(i), x+inset, 399+inset, size, 25 + 4*emphasis);
-                center(shorten(apps.get(i).label, 15), x+49, 518, 12, fg(), medium);
+                App favorite = favoriteApps.get(i);
+                drawIcon(favorite, x+inset, 399+inset, size, 25 + 4*emphasis);
+                center(shorten(favorite.label, 15), x+49, 518, 12, fg(), medium);
             }
             if (appFocus != null) {
                 outline(appFocus.left-appScroll, appFocus.top, appFocus.width(), appFocus.height(),
@@ -596,16 +739,17 @@ public final class MainActivity extends Activity {
 
         private void drawStore() {
             rect(0,0,1100,619,0,color(dark ? "#EE252642" : "#EAF1F0F9"));
-            text("Store",69,68,31,fg(),bold);
-            text(apps.size() + " installed apps",166,68,13,secondary(),regular);
+            text("All Apps",69,68,31,fg(),bold);
+            text(apps.size() + " installed apps",218,68,13,secondary(),regular);
             text("Back to Home",956,66,13,secondary(),medium);
             if (apps.isEmpty()) return;
-            App app = apps.get(Math.min(storeSelected, apps.size()-1));
+            App app = apps.get(storeSelected);
             drawIcon(app,69,101,123,31);
             text(category(app),218,130,11,accent(),bold);
             text(shorten(app.label, 36),216,169,36,fg(),bold);
             text(description(app),218,195,13,secondary(),regular);
-            text("Press OK to open",218,220,12,accent(),medium);
+            text((favorites.contains(app.pkg) ? "★ Favorite  •  " : "") + "Press OK for app options",
+                    218,220,12,accent(),medium);
             text("Apps",69,269,16,fg(),bold);
             int pageStart = (storeSelected / 18) * 18;
             for (int i = pageStart; i < Math.min(apps.size(), pageStart+18); i++) {
@@ -941,7 +1085,7 @@ public final class MainActivity extends Activity {
             if (code==KeyEvent.KEYCODE_BACK) {
                 if (screen == 4) showScreen(clockReturnScreen);
                 else if (screen != 0) showScreen(0);
-                else zone=2;
+                else focusHome();
             } else {
                 int x = code==KeyEvent.KEYCODE_DPAD_LEFT ? -1 : code==KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : 0;
                 int y = code==KeyEvent.KEYCODE_DPAD_UP ? -1 : code==KeyEvent.KEYCODE_DPAD_DOWN ? 1 : 0;
@@ -953,7 +1097,7 @@ public final class MainActivity extends Activity {
                     if (ok && storeMarket) {
                         open(new Intent(Intent.ACTION_VIEW, Uri.parse("market://search?q=video&c=apps")));
                     } else if (ok && !apps.isEmpty()) {
-                        open(apps.get(storeSelected).launch);
+                        showAppOptions(apps.get(storeSelected));
                     } else if (storeMarket) {
                         if (y < 0) storeMarket = false;
                     } else if (y > 0 && storeSelected + 9 >= apps.size()) {
@@ -992,39 +1136,63 @@ public final class MainActivity extends Activity {
             appScrollAnimator.start();
         }
 
+        private void focusHome() {
+            zone = favoriteApps.isEmpty() ? 0 : 2;
+            if (zone == 0) nav = 1;
+        }
+
+        private void refreshFavorites() {
+            favoriteApps.clear();
+            for (App app : apps) if (favorites.contains(app.pkg)) favoriteApps.add(app);
+            favoriteApps.sort(Comparator.comparingInt(app -> favorites.indexOf(app.pkg)));
+            selected = clamp(selected, favoriteApps.size() - 1);
+            if (favoriteApps.isEmpty() && zone != 0) focusHome();
+            updateAppScroll(false);
+        }
+
+        private void toggleFavorite(App app) {
+            boolean added = !favorites.remove(app.pkg);
+            if (added) favorites.add(0, app.pkg);
+            prefs.edit().putString("favorites", String.join(",", favorites)).apply();
+            notice = app.label + (added ? " added to favorites" : " removed from favorites");
+            noticeUntil = SystemClock.uptimeMillis() + 2200;
+            handler.postDelayed(this::invalidate, 2200);
+            refreshFavorites();
+        }
+
+        private void showAppOptions(App app) {
+            String favoriteAction = favorites.contains(app.pkg) ? "Remove from favorites" : "Add to favorites";
+            new AlertDialog.Builder(MainActivity.this).setTitle(app.label)
+                    .setItems(new String[]{"Open", favoriteAction}, (dialog, choice) -> {
+                        if (choice == 0) open(app.launch);
+                        else toggleFavorite(app);
+                    }).show();
+        }
+
         private void homeKey(int x,int y,boolean ok) {
             if(y!=0) {
-                zone=clamp(zone+y,2);
+                zone=clamp(zone+y,favoriteApps.isEmpty() ? 0 : 2);
                 if(zone==1) action=0;
             }
             if(x!=0) {
-                if(zone==0) nav=clamp(nav+x,3);
+                if(zone==0) nav=clamp(nav+x,tabs.length);
                 if(zone==1) action=clamp(action+x,1);
                 if (zone == 2) {
-                    selected = clamp(selected + x, apps.size() - 1);
+                    selected = clamp(selected + x, favoriteApps.size() - 1);
                     updateAppScroll(true);
                 }
             }
             if(!ok) return;
             App app=current();
             if(zone==0) {
-                if(nav==0) zone=2;
-                if(nav==1) { storeSelected=selected; storeMarket=false; showScreen(3); }
-                if(nav==2) { showScreen(1); row=2; key=0; }
-                if(nav==3) { showScreen(2); quick=0; }
+                if(nav==0) focusHome();
+                else if(nav==1) { storeMarket=false; showScreen(3); }
+                else if(nav==2) { showScreen(1); row=2; key=0; }
+                else if(nav==3) { showScreen(2); quick=0; }
+                else showGoogleAccount();
             } else if(app!=null) {
                 if(zone==2 || action==0) open(app.launch);
-                else {
-                    boolean added = !favorites.remove(app.pkg);
-                    if (added) favorites.add(0,app.pkg);
-                    notice = app.label + (added ? " added to favorites" : " removed from favorites");
-                    noticeUntil = SystemClock.uptimeMillis() + 2200;
-                    handler.postDelayed(this::invalidate, 2200);
-                    prefs.edit().putString("favorites",String.join(",",favorites)).apply();
-                    sortApps();
-                    selected=apps.indexOf(app);
-                    updateAppScroll(false);
-                }
+                else toggleFavorite(app);
             }
         }
 

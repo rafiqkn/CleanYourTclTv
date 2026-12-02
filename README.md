@@ -1,6 +1,8 @@
 # Nava TV
 
-Nava TV is a remote-first Android TV Home launcher. It includes an installed-app catalog, favorites, an on-screen search keyboard, light and dark appearance, and a Quick Settings panel with live volume feedback.
+This is a TCL-tested customization of [Nava TV by aboodmohd](https://github.com/aboodmohd/-Nava-TV), a remote-first Android TV launcher with an on-screen search keyboard, light and dark themes, and Quick Settings.
+
+Home shows only favorites. In **All Apps**, select any app and press OK to open it or change its favorite status. The Home header shows RAM and internal storage usage, a larger date and clock, and the name and picture of a locally configured YouTube profile. Press OK on the profile badge to see the saved handle. Without a configured picture, the badge lets you choose a device Google account. **India (Asia)** is available in Nava's Region setting without changing the TV's time zone.
 
 ## Screenshots
 
@@ -12,7 +14,7 @@ Nava TV is a remote-first Android TV Home launcher. It includes an installed-app
 
 ## Install
 
-Download `nava-tv.apk` from [GitHub Releases](https://github.com/aboodmohd/-Nava-TV/releases). The APK supports Android 8.0 and newer. With ADB connected to your TV, run:
+Build `nava-tv.apk` using the [steps below](#build). The [upstream releases](https://github.com/aboodmohd/-Nava-TV/releases) do not include this customization. The APK supports Android 8.0 and newer. With ADB connected to your TV, run:
 
 ```sh
 adb install -r nava-tv.apk
@@ -23,7 +25,7 @@ Press Home on the remote to open Nava TV. Some TV firmware restricts changing th
 
 ## Compatibility
 
-Tested on an **Expressluck StarSat 4K TV running Android TV 14** with a D-pad remote. The APK targets Android TV and can install on Android 8.0 or later. Other TV models and Android versions have yet to be verified.
+The upstream launcher was tested on an **Expressluck StarSat 4K TV running Android TV 14**. This customization was tested on a **TCL G06 running Android TV 11**. The APK can install on Android 8.0 or later.
 
 Nava TV is a standalone launcher built after setting up [CleanYourTV](https://github.com/Gathin23/cleanyourtv) on the StarSat. It leaves app packages and debloating to the TV owner.
 
@@ -47,6 +49,8 @@ r8.jar
 ```
 
 The `android-14` directory name comes from the Linux Build Tools archive. Run `./build.sh` to produce `build/nava-tv.apk`. The build generates a local signing key in `build/nava.keystore` on first use. Keep that key for future updates to your installation. A locally built APK uses your own signing key and cannot update a release signed with a different key.
+
+For a private build with a YouTube badge, include `youtube-avatar.png` (a square crop) and `youtube-profile.txt` (display name on line one, optional `@handle` on line two) in the APK's assets. These are a snapshot, not a live YouTube connection. Do not publish or commit your personal profile assets or an APK containing them.
 
 ## License
 
