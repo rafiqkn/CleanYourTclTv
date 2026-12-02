@@ -6,7 +6,9 @@ Home shows only favorites. In **All Apps**, select any app and press OK to open 
 
 ## Screenshots
 
-![Nava TV Home with the featured app and app row](docs/images/home.webp)
+![Nava Home on a TCL G06 with favorites, RAM, and storage readouts](docs/images/tcl-home.webp)
+
+*Captured on the TCL G06. The account badge is anonymized.*
 
 | Search | Quick Settings |
 | --- | --- |
