@@ -1,13 +1,21 @@
 package tv.nava.home;
 
+import android.Manifest;
 import android.accounts.Account;
 import android.accounts.AccountManager;
 import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.ActivityManager;
 import android.app.AlertDialog;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothManager;
+import android.content.ActivityNotFoundException;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.*;
 import android.graphics.drawable.Drawable;
@@ -15,6 +23,7 @@ import android.media.AudioManager;
 import android.net.Uri;
 import android.net.ConnectivityManager;
 import android.net.NetworkCapabilities;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.StatFs;
@@ -33,11 +42,17 @@ import java.util.*;
 
 public final class MainActivity extends Activity {
     private static final String GOOGLE_ACCOUNT_TYPE = "com.google";
-    private static final int CHOOSE_GOOGLE_ACCOUNT = 1;
+    private static final int CHOOSE_GOOGLE_ACCOUNT = 1, REQUEST_BLUETOOTH_CONNECT = 2;
+    private static final int ARRANGE_SCREEN = 5, ARRANGE_COLUMNS = 4;
     private final List<App> apps = new ArrayList<>();
     private final List<String> favorites = new ArrayList<>();
     private SharedPreferences prefs;
     private Home home;
+    private BluetoothAdapter bluetooth;
+    private int bluetoothState = BluetoothAdapter.ERROR;
+    private final BroadcastReceiver bluetoothChanged = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) { refreshBluetoothState(); }
+    };
 
     private static final class App {
         final String label, pkg;
@@ -57,9 +72,24 @@ public final class MainActivity extends Activity {
         for (String pkg : prefs.getString("favorites", "").split(",")) {
             if (!pkg.isEmpty()) favorites.add(pkg);
         }
+        BluetoothManager manager = getSystemService(BluetoothManager.class);
+        bluetooth = manager == null ? null : manager.getAdapter();
         home = new Home();
         setContentView(home);
         getWindow().getDecorView().setSystemUiVisibility(5894);
+    }
+
+    @Override protected void onStart() {
+        super.onStart();
+        if (canToggleBluetooth()) {
+            registerReceiver(bluetoothChanged, new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED));
+            refreshBluetoothState();
+        }
+    }
+
+    @Override protected void onStop() {
+        if (canToggleBluetooth()) unregisterReceiver(bluetoothChanged);
+        super.onStop();
     }
 
     @Override protected void onResume() {
@@ -116,7 +146,7 @@ public final class MainActivity extends Activity {
     private void chooseGoogleAccount() {
         try {
             startActivityForResult(AccountManager.newChooseAccountIntent(null, null,
-                    new String[]{GOOGLE_ACCOUNT_TYPE}, "Choose a Google account to display in Nava TV",
+                    new String[]{GOOGLE_ACCOUNT_TYPE}, "Choose a Google account to display in KndroidTV",
                     null, null, null), CHOOSE_GOOGLE_ACCOUNT);
         } catch (android.content.ActivityNotFoundException | SecurityException unavailable) {
             android.widget.Toast.makeText(this, "Google account picker is unavailable on this TV",
@@ -150,11 +180,138 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void open(Intent intent) {
+    private boolean tryOpen(Intent intent) {
         try {
             startActivity(intent);
-        } catch (android.content.ActivityNotFoundException | SecurityException unavailable) {
+            return true;
+        } catch (ActivityNotFoundException | SecurityException unavailable) {
+            return false;
+        }
+    }
+
+    private void open(Intent intent) {
+        if (!tryOpen(intent)) {
             android.widget.Toast.makeText(this, "This action is unavailable on this TV", android.widget.Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void openBluetoothSettings() {
+        if (tryOpen(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS))) return;
+        if (tryOpen(new Intent("com.android.tv.settings.ACCESSORIES_CONNECTED_DEVICES")
+                .setPackage("com.android.tv.settings"))) return;
+        open(new Intent(Settings.ACTION_SETTINGS));
+    }
+
+    private boolean canToggleBluetooth() {
+        return bluetooth != null && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU;
+    }
+
+    private boolean hasBluetoothAccess() {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.S
+                || checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void refreshBluetoothState() {
+        int next = BluetoothAdapter.ERROR;
+        if (canToggleBluetooth() && hasBluetoothAccess()) {
+            try { next = bluetooth.getState(); } catch (SecurityException ignored) { }
+        }
+        if (next != bluetoothState) {
+            bluetoothState = next;
+            home.invalidate();
+        }
+    }
+
+    private String bluetoothStatus() {
+        switch (bluetoothState) {
+            case BluetoothAdapter.STATE_ON: return "On · Hold OK";
+            case BluetoothAdapter.STATE_OFF: return "Off · Hold OK";
+            case BluetoothAdapter.STATE_TURNING_ON: return "Turning on…";
+            case BluetoothAdapter.STATE_TURNING_OFF: return "Turning off…";
+            default: return bluetooth == null ? "Unavailable" : canToggleBluetooth() ? "Hold OK for menu" : "Open settings";
+        }
+    }
+
+    private void pressBluetooth() {
+        if (!canToggleBluetooth()) {
+            openBluetoothSettings();
+            return;
+        }
+        if (!hasBluetoothAccess()) {
+            requestPermissions(new String[]{Manifest.permission.BLUETOOTH_CONNECT}, REQUEST_BLUETOOTH_CONNECT);
+            return;
+        }
+        refreshBluetoothState();
+        if (bluetoothState == BluetoothAdapter.STATE_ON) {
+            AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Turn off Bluetooth?")
+                    .setMessage("A Bluetooth remote or controller may disconnect.")
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Turn off", (d, which) -> setBluetoothEnabled(false)).show();
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus();
+        } else if (bluetoothState == BluetoothAdapter.STATE_OFF) {
+            setBluetoothEnabled(true);
+        } else if (bluetoothState == BluetoothAdapter.ERROR) {
+            openBluetoothSettings();
+        }
+    }
+
+    private void setBluetoothEnabled(boolean enabled) {
+        try {
+            if (enabled ? bluetooth.enable() : bluetooth.disable()) {
+                refreshBluetoothState();
+                return;
+            }
+        } catch (SecurityException unavailable) { }
+        openBluetoothSettings();
+    }
+
+    @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQUEST_BLUETOOTH_CONNECT) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED && home.isBluetoothFocused()) {
+                pressBluetooth();
+            } else {
+                refreshBluetoothState();
+            }
+        }
+    }
+
+    private static boolean confirmKey(int code) {
+        return code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_BUTTON_A;
+    }
+
+    static int arrangeTarget(int selected, int x, int y, int count) {
+        int column = selected % ARRANGE_COLUMNS + x;
+        int row = selected / ARRANGE_COLUMNS + y;
+        int start = row * ARRANGE_COLUMNS;
+        if (column < 0 || column >= ARRANGE_COLUMNS || row < 0 || start >= count) return selected;
+        int target = start + column;
+        if (y != 0) return Math.min(target, count - 1);
+        return target < count ? target : selected;
+    }
+
+    // Replace only the slots belonging to visible apps, keeping unavailable favorites.
+    static void replaceVisibleOrder(List<String> saved, List<String> arranged) {
+        Iterator<String> next = arranged.iterator();
+        for (int i = 0; i < saved.size() && next.hasNext(); i++) {
+            if (arranged.contains(saved.get(i))) saved.set(i, next.next());
+        }
+    }
+
+    // The transpose lets a second pass apply the same filter vertically.
+    static void frostRows(int[] source, int[] transposed, int width, int height) {
+        for (int y=0; y<height; y++) {
+            for (int x=0; x<width; x++) {
+                int red=0, green=0, blue=0;
+                for (int dx=-3; dx<=3; dx++) {
+                    int pixel = source[y*width + Math.max(0, Math.min(width-1, x+dx))];
+                    int weight = 4 - Math.abs(dx);
+                    red += ((pixel >>> 16) & 255) * weight;
+                    green += ((pixel >>> 8) & 255) * weight;
+                    blue += (pixel & 255) * weight;
+                }
+                transposed[x*height+y] = 0xFF000000 | (((red+8)/16) << 16) | (((green+8)/16) << 8) | ((blue+8)/16);
+            }
         }
     }
 
@@ -179,7 +336,8 @@ public final class MainActivity extends Activity {
         private final Typeface medium = Typeface.create("sans-serif-medium", Typeface.NORMAL);
         private final Typeface bold = Typeface.create("sans-serif", Typeface.BOLD);
         private final String[] tabs = {"Home", "All Apps", "Search", "Settings"};
-        private final String[] tiles = {"Wi-Fi", "Region", "Language", "Appearance", "Cursor",
+        private static final int BLUETOOTH_TILE = 1, SOUND_TILE = 8;
+        private final String[] tiles = {"Wi-Fi", "Bluetooth", "Region", "Language", "Appearance", "Cursor",
                 "Screensaver", "Playlist", "Sound", "About", "Power"};
         private final Typeface light = Typeface.create("sans-serif-light", Typeface.NORMAL);
         private final ConnectivityManager connectivity = getSystemService(ConnectivityManager.class);
@@ -260,10 +418,17 @@ public final class MainActivity extends Activity {
         private final String[] regions = {"United States", "United Arab Emirates", "United Kingdom", "India (Asia)"};
         private String playlist = prefs.getString("playlist", "");
         private final List<App> favoriteApps = new ArrayList<>();
+        private final List<App> arrangedApps = new ArrayList<>();
+        private int arrangeIndex;
         private int selected, zone = 2, nav, action, screen, quick, row = 2, key, result;
         private String query = "";
         private Canvas canvas;
         private final Bitmap[] backdrops = new Bitmap[2];
+        private static final int FROST_WIDTH = 160, FROST_HEIGHT = 90;
+        private final BitmapShader[] frostedWallpapers = new BitmapShader[2];
+        private final Bitmap[] settingsGlass = new Bitmap[2];
+        private final Bitmap[] navigationGlass = new Bitmap[2];
+        private final Bitmap[] favoritesGlass = new Bitmap[2];
         private final float[] paletteFrom = new float[2];
         private final float[] palette = new float[2];
         private int paletteTarget = -1;
@@ -286,7 +451,7 @@ public final class MainActivity extends Activity {
             loadYoutubeBadge();
             setFocusableInTouchMode(true);
             requestFocus();
-            setContentDescription("Nava TV launcher");
+            setContentDescription("KndroidTV launcher");
         }
 
         private void loadYoutubeBadge() {
@@ -406,7 +571,9 @@ public final class MainActivity extends Activity {
             target.translate((getWidth()-1100*scale)/2, (getHeight()-619*scale)/2);
             target.scale(scale, scale);
             target.clipRect(0, 0, 1100, 619);
-            if (screen == 1 && android.os.Build.VERSION.SDK_INT >= 31 && canvas.isHardwareAccelerated()) {
+            if (screen == ARRANGE_SCREEN) {
+                drawArrange();
+            } else if (screen == 1 && android.os.Build.VERSION.SDK_INT >= 31 && canvas.isHardwareAccelerated()) {
                 int frameKey = Objects.hash(selected, dark, favoriteApps, regionIndex);
                 if (blurred == null || blurKey != frameKey) {
                     blurred = new RenderNode("Search backdrop");
@@ -486,6 +653,7 @@ public final class MainActivity extends Activity {
         }
 
         private void showScreen(int next) {
+            if (screen == ARRANGE_SCREEN && next != ARRANGE_SCREEN) arrangedApps.clear();
             screen = next;
             previousAppearance = null;
             screenStarted = SystemClock.uptimeMillis();
@@ -528,7 +696,7 @@ public final class MainActivity extends Activity {
                         return backdrop;
                     }
                 } catch (java.io.IOException unavailable) {
-                    android.util.Log.w("NavaTV", "Could not load wallpaper", unavailable);
+                    android.util.Log.w("KndroidTV", "Could not load wallpaper", unavailable);
                 }
             }
             boolean night = key == 1;
@@ -573,30 +741,26 @@ public final class MainActivity extends Activity {
         }
 
         private void drawNavigation() {
-            paint.setShader(new LinearGradient(371,26,729,62,
-                    color(dark ? "#B22A2C4B" : "#76FFFFFF"),
-                    color(dark ? "#93232541" : "#47FFFFFF"),Shader.TileMode.CLAMP));
-            rect(371,26,358,36,18,Color.WHITE);
-            paint.setShader(null);
-            outline(371,26,358,36,18,color(dark ? "#557F8BC5" : "#B0FFFFFF"),1);
+            drawGlass(navigationGlass,371,26,358,36,18);
+            int fill = dark ? 0x96717EB5 : 0xD2FFFFFF;
             int focusedTab = zone==0 && screen==0 && nav < tabs.length ? nav : -1;
             if (focusedTab >= 0) {
                 RectF active = movingFocus(0,375 + focusedTab*87,30,84,28);
-                rect(active.left,active.top,active.width(),active.height(),14,
-                        color(dark ? "#74606B9C" : "#AFFAFAFF"));
+                rect(active.left,active.top,active.width(),active.height(),14,fill);
                 outline(active.left,active.top,active.width(),active.height(),14,
-                        color(dark ? "#667C8ACB" : "#B4FFFFFF"),1);
+                        dark ? 0xA4AAB8FF : 0x7F5967BE,1.1f);
             } else {
-                rect(375,30,84,28,14,color(dark ? "#74606B9C" : "#AFFAFAFF"));
+                rect(375,30,84,28,14,fill);
             }
+            float labelSize = 13;
+            paint.setTypeface(bold);
+            paint.setTextSize(labelSize);
             for (int i=0; i<tabs.length; i++) {
                 float midpoint = 417+i*87;
                 int ink = i==Math.max(0, focusedTab) ? fg() : secondary();
-                paint.setTypeface(medium);
-                paint.setTextSize(12);
                 float labelX = midpoint - (paint.measureText(tabs[i])+16)/2 + 16;
                 drawNavIcon(i,labelX-16,39,ink);
-                text(tabs[i],labelX,48,12,ink,medium);
+                text(tabs[i],labelX,48,labelSize,ink,bold);
             }
         }
 
@@ -604,7 +768,7 @@ public final class MainActivity extends Activity {
             canvas.save();
             canvas.translate(x,y);
             paint.setColor(color);
-            paint.setStrokeWidth(1.05f);
+            paint.setStrokeWidth(1.6f);
             paint.setStrokeJoin(Paint.Join.ROUND);
             paint.setStrokeCap(Paint.Cap.ROUND);
             paint.setStyle(Paint.Style.STROKE);
@@ -692,8 +856,10 @@ public final class MainActivity extends Activity {
                 text("No favorites yet", 69, 188, 36, fg(), bold);
                 text("Pick an app in All Apps and choose Add to favorites.", 69, 225, 16, secondary(), regular);
             }
+            if (app != null) drawGlass(favoritesGlass,0,365,1100,171,24);
             text("Favorites", 69, 384, 16, fg(), bold);
             text(regions[regionIndex], 157, 384, 11, secondary(), regular);
+            if (app != null && screen == 0) text("Hold OK to arrange", 888, 384, 12, secondary(), medium);
             canvas.save();
             canvas.clipRect(0, 389, 1100, 536);
             RectF appFocus = zone==2 && screen==0 && !favoriteApps.isEmpty()
@@ -735,6 +901,26 @@ public final class MainActivity extends Activity {
             drawIcon(app, 774, 98, 218, 58);
             if (opacity < 1) canvas.restore();
             canvas.restore();
+        }
+
+        private void drawArrange() {
+            background();
+            text("Arrange favorites",69,77,34,fg(),bold);
+            text("D-pad: move   •   OK: save order   •   Back: cancel",69,111,16,secondary(),medium);
+            int pageSize = ARRANGE_COLUMNS * 3;
+            int first = arrangeIndex / pageSize * pageSize;
+            for (int i = first; i < Math.min(arrangedApps.size(), first + pageSize); i++) {
+                int slot = i - first;
+                int x = 69 + slot % ARRANGE_COLUMNS * 246;
+                int y = 151 + slot / ARRANGE_COLUMNS * 145;
+                boolean picked = i == arrangeIndex;
+                rect(x,y,216,127,20,color(dark ? (picked ? "#A055629F" : "#A02A2C4B")
+                                               : (picked ? "#EFFFFFFF" : "#99FFFFFF")));
+                App app = arrangedApps.get(i);
+                drawIcon(app,x+66,y+9,84,22);
+                center(shorten(app.label,22),x+108,y+111,14,fg(),medium);
+                if (picked) focus(x,y,216,127,20);
+            }
         }
 
         private void drawStore() {
@@ -951,65 +1137,94 @@ public final class MainActivity extends Activity {
         }
 
         private String[] quickValues(String networkStatus) {
-            return new String[]{networkStatus, regions[regionIndex], "System language",
+            return new String[]{networkStatus, bluetoothStatus(), regions[regionIndex], "System language",
                     dark ? "Dark" : "Light", "Accessibility", "Preview clock",
                     playlist.isEmpty() ? "Add IPTV URL" : "IPTV configured", "TV audio", "Version 1.2.1", "Power options"};
         }
 
-        private void drawSettings() {
-            int panelTint = color(dark ? "#FA282843" : "#F6ECE6F3");
-            rect(756,18,319,582,24,panelTint);
-            if (!dark) {
-                paint.setShader(new RadialGradient(819,247,200,
-                        new int[]{color("#C78DD3F9"),color("#648FCBFE"),Color.TRANSPARENT},
-                        new float[]{0,.53f,1},Shader.TileMode.CLAMP));
-                rect(756,18,319,582,24,Color.WHITE);
-                paint.setShader(new RadialGradient(1080,390,145,color("#66F7A5CC"),
-                        Color.TRANSPARENT,Shader.TileMode.CLAMP));
-                rect(756,18,319,582,24,Color.WHITE);
-                paint.setShader(null);
+        private BitmapShader frostedWallpaper(int theme) {
+            if (frostedWallpapers[theme] != null) return frostedWallpapers[theme];
+            Bitmap small = Bitmap.createScaledBitmap(backdrop(theme), FROST_WIDTH, FROST_HEIGHT, true);
+            int[] pixels = new int[FROST_WIDTH * FROST_HEIGHT];
+            int[] scratch = new int[pixels.length];
+            small.getPixels(pixels, 0, FROST_WIDTH, 0, 0, FROST_WIDTH, FROST_HEIGHT);
+            frostRows(pixels, scratch, FROST_WIDTH, FROST_HEIGHT);
+            frostRows(scratch, pixels, FROST_HEIGHT, FROST_WIDTH);
+            Bitmap blurred = Bitmap.createBitmap(pixels, FROST_WIDTH, FROST_HEIGHT, Bitmap.Config.ARGB_8888);
+            BitmapShader frost = new BitmapShader(blurred, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+            Matrix fit = new Matrix();
+            fit.setScale(1100f / FROST_WIDTH, 619f / FROST_HEIGHT);
+            frost.setLocalMatrix(fit);
+            return frostedWallpapers[theme] = frost;
+        }
+
+        private void drawGlass(Bitmap[] panels, int x, int y, int w, int h, int radius) {
+            int theme = dark ? 1 : 0;
+            Bitmap panel = panels[theme];
+            if (panel == null) {
+                // shortcut: bake the static wallpaper at rest; resample if live backgrounds are added.
+                panel = Bitmap.createBitmap(w+2, h+2, Bitmap.Config.ARGB_8888);
+                panel.setDensity(Bitmap.DENSITY_NONE);
+                Canvas surface = new Canvas(panel);
+                surface.translate(1-x, 1-y);
+                RectF bounds = new RectF(x,y,x+w,y+h);
+                Paint shading = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+                shading.setShader(frostedWallpaper(theme));
+                surface.drawRoundRect(bounds,radius,radius,shading);
+                shading.setShader(new LinearGradient(x,y,x+w,y+h,
+                        dark ? 0xA5262940 : 0x9DF8FAFF, dark ? 0xCC1D1C31 : 0x70DEE4FA, Shader.TileMode.CLAMP));
+                surface.drawRoundRect(bounds,radius,radius,shading);
+                shading.setShader(null);
+                shading.setColor(dark ? 0x62FFFFFF : 0xEAFFFFFF);
+                shading.setStyle(Paint.Style.STROKE);
+                shading.setStrokeWidth(1);
+                surface.drawRoundRect(bounds,radius,radius,shading);
+                panel.prepareToDraw();
+                panels[theme] = panel;
             }
-            outline(756,18,319,582,24,color(dark ? "#32FFFFFF" : "#D2FFFFFF"),1);
+            paint.setColor(Color.WHITE);
+            canvas.drawBitmap(panel,x-1,y-1,paint);
+        }
+
+        private void drawSettings() {
+            drawGlass(settingsGlass,756,18,319,582,24);
             text(clock("HH:mm"),777,77,44,fg(),light);
             text(clock("EEEE, MMMM d"),777,99,12,secondary(),regular);
 
             String status = networkStatus();
             boolean wifi = status.equals("Connected");
             int tileFill = color(dark ? "#68434D6D" : "#A8FFFFFF");
-            for (int i=0; i<tiles.length; i++) {
-                rect(777+(i%2)*143,121+(i/2)*64,134,57,15,
-                        i==0 && wifi ? color("#4857CB") : tileFill);
-            }
-            rect(777,455,277,55,15,tileFill);
-            RectF highlight = quick==10 ? movingFocus(5,777,455,277,55)
-                    : movingFocus(5,777+(quick%2)*143,121+(quick/2)*64,134,57);
-
-            float fillPercent = displayedVolume();
-            int percent = volumePercent;
-            int track = color(dark ? "#151728" : "#1D202B");
-            rect(817,479,182,8,4,track);
-            if (fillPercent>0) rect(817,479,182*fillPercent/100f,8,4,color(dark ? "#B1BEFF" : "#F6F7FF"));
-
             String[] values = quickValues(status);
             for (int i=0; i<tiles.length; i++) {
                 int x=777+(i%2)*143, y=121+(i/2)*64;
-                boolean connectedTile = i==0 && wifi;
-                int main = connectedTile ? Color.WHITE : fg();
-                int detail = connectedTile ? color("#ECEFFF") : secondary();
+                boolean active = (i==0 && wifi) || (i==BLUETOOTH_TILE && bluetoothState==BluetoothAdapter.STATE_ON);
+                rect(x,y,134,57,15,active ? color("#4857CB") : tileFill);
+                int main = active ? Color.WHITE : fg();
+                int detail = active ? color("#ECEFFF") : secondary();
                 drawSettingIcon(i,x+11,y+11,main);
                 text(tiles[i],x+11,y+37,12,main,bold);
                 text(values[i],x+11,y+50,10,detail,regular);
             }
-            drawSettingIcon(7,792,477,fg());
-            center(Integer.toString(percent),1033,487,11,fg(),bold);
+
+            int volumeY = 121 + ((tiles.length+1)/2)*64 + 10;
+            rect(777,volumeY,277,55,15,tileFill);
+            RectF highlight = quick==tiles.length ? movingFocus(5,777,volumeY,277,55)
+                    : movingFocus(5,777+(quick%2)*143,121+(quick/2)*64,134,57);
+            float fillPercent = displayedVolume();
+            int percent = volumePercent;
+            int track = color(dark ? "#151728" : "#1D202B");
+            rect(817,volumeY+24,182,8,4,track);
+            if (fillPercent>0) rect(817,volumeY+24,182*fillPercent/100f,8,4,color(dark ? "#B1BEFF" : "#F6F7FF"));
+            drawSettingIcon(SOUND_TILE,792,volumeY+22,fg());
+            center(Integer.toString(percent),1033,volumeY+32,11,fg(),bold);
             if (!dark) {
                 outline(highlight.left-3,highlight.top-3,highlight.width()+6,highlight.height()+6,
                         18,color("#4857CB"),1.8f);
             }
             outline(highlight.left-.8f,highlight.top-.8f,highlight.width()+1.6f,highlight.height()+1.6f,
                     16,color(dark ? "#A8FFFFFF" : "#D0FFFFFF"),dark ? 1.5f : 1f);
-            text("1.2.1",777,576,10,secondary(),regular);
-            text("Back to close",982,576,10,secondary(),regular);
+            text("1.2.1",777,590,10,secondary(),regular);
+            text("Back to close",982,590,10,secondary(),regular);
         }
 
         private void drawSettingIcon(int icon, float x, float y, int ink) {
@@ -1027,44 +1242,47 @@ public final class MainActivity extends Activity {
                     canvas.drawArc(4,8,9,12,215,110,false,paint);
                     canvas.drawPoint(6.5f,11.4f,paint);
                     break;
-                case 1:
+                case BLUETOOTH_TILE:
+                    iconPath(2.5f,3,10,10,6.5f,13,6.5f,0,10,3,2.5f,10);
+                    break;
+                case 2:
                     iconPath(3,7,6.5f,12,10,7);
                     canvas.drawArc(2,1,11,10,165,210,false,paint);
                     canvas.drawCircle(6.5f,5.3f,1.4f,paint);
                     break;
-                case 2:
+                case 3:
                     canvas.drawCircle(6.5f,6.5f,5.9f,paint);
                     canvas.drawOval(4,0.6f,9,12.4f,paint);
                     canvas.drawLine(.8f,6.5f,12.2f,6.5f,paint);
                     break;
-                case 3:
+                case 4:
                     canvas.drawCircle(6.5f,6.5f,5.8f,paint);
                     paint.setStyle(Paint.Style.FILL);
                     canvas.drawArc(.7f,.7f,12.3f,12.3f,-90,180,true,paint);
                     break;
-                case 4:
+                case 5:
                     iconPath(2,1,10.8f,7.2f,7.2f,7.7f,9.4f,11.2f,7.6f,12.1f,5.3f,8.6f,2.8f,11,2,1);
                     break;
-                case 5:
+                case 6:
                     canvas.drawArc(1,0.6f,12.6f,12.2f,25,235,false,paint);
                     canvas.drawArc(4,-1,14,9.9f,38,126,false,paint);
                     break;
-                case 6:
+                case 7:
                     for (int yLine=3; yLine<=11; yLine+=4) {
                         canvas.drawPoint(1.5f,yLine,paint);
                         canvas.drawLine(4,yLine,12,yLine,paint);
                     }
                     break;
-                case 7:
+                case SOUND_TILE:
                     iconPath(1,5,3.6f,5,6.6f,2.4f,6.6f,10.6f,3.6f,8,1,8,1,5);
                     canvas.drawArc(4,2.4f,12.2f,10.6f,-50,100,false,paint);
                     break;
-                case 8:
+                case 9:
                     canvas.drawCircle(6.5f,6.5f,5.9f,paint);
                     canvas.drawPoint(6.5f,3.5f,paint);
                     canvas.drawLine(6.5f,5.5f,6.5f,9.5f,paint);
                     break;
-                case 9:
+                case 10:
                     canvas.drawArc(1,2,12,12.5f,-51,282,false,paint);
                     canvas.drawLine(6.5f,.8f,6.5f,6.5f,paint);
                     break;
@@ -1089,7 +1307,7 @@ public final class MainActivity extends Activity {
             } else {
                 int x = code==KeyEvent.KEYCODE_DPAD_LEFT ? -1 : code==KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : 0;
                 int y = code==KeyEvent.KEYCODE_DPAD_UP ? -1 : code==KeyEvent.KEYCODE_DPAD_DOWN ? 1 : 0;
-                boolean ok=code==KeyEvent.KEYCODE_DPAD_CENTER || code==KeyEvent.KEYCODE_ENTER || code==KeyEvent.KEYCODE_BUTTON_A;
+                boolean ok=confirmKey(code);
                 if(x==0 && y==0 && !ok) return false;
                 if(screen==1) searchKey(x,y,ok);
                 else if(screen==2) settingsKey(x,y,ok);
@@ -1108,6 +1326,7 @@ public final class MainActivity extends Activity {
                         if (before / 18 != storeSelected / 18) focusGroup = -1;
                     }
                 } else if (screen==4) showScreen(clockReturnScreen);
+                else if (screen==ARRANGE_SCREEN) arrangeKey(x,y,ok);
                 else homeKey(x,y,ok);
             }
             invalidate();
@@ -1150,11 +1369,46 @@ public final class MainActivity extends Activity {
             updateAppScroll(false);
         }
 
+        private boolean isFavoriteFocused() { return screen == 0 && zone == 2 && !favoriteApps.isEmpty(); }
+
+        private boolean tracksConfirm() {
+            return isFavoriteFocused() || isBluetoothFocused() || screen == ARRANGE_SCREEN;
+        }
+
+        private void startArrange() {
+            arrangedApps.addAll(favoriteApps);
+            arrangeIndex = selected;
+            showScreen(ARRANGE_SCREEN);
+            announceForAccessibility("Arrange " + arrangedApps.get(arrangeIndex).label
+                    + ". Use the direction buttons to move. OK saves the order. Back cancels.");
+        }
+
+        private void arrangeKey(int x, int y, boolean ok) {
+            if (ok) {
+                List<String> order = new ArrayList<>(arrangedApps.size());
+                for (App app : arrangedApps) order.add(app.pkg);
+                replaceVisibleOrder(favorites, order);
+                selected = arrangeIndex;
+                saveFavorites("Favorites order saved");
+                showScreen(0);
+                return;
+            }
+            int target = arrangeTarget(arrangeIndex, x, y, arrangedApps.size());
+            if (target == arrangeIndex) return;
+            arrangedApps.add(target, arrangedApps.remove(arrangeIndex));
+            arrangeIndex = target;
+            announceForAccessibility("Row " + (target / ARRANGE_COLUMNS + 1) + ", column " + (target % ARRANGE_COLUMNS + 1));
+        }
+
         private void toggleFavorite(App app) {
             boolean added = !favorites.remove(app.pkg);
             if (added) favorites.add(0, app.pkg);
+            saveFavorites(app.label + (added ? " added to favorites" : " removed from favorites"));
+        }
+
+        private void saveFavorites(String message) {
             prefs.edit().putString("favorites", String.join(",", favorites)).apply();
-            notice = app.label + (added ? " added to favorites" : " removed from favorites");
+            notice = message;
             noticeUntil = SystemClock.uptimeMillis() + 2200;
             handler.postDelayed(this::invalidate, 2200);
             refreshFavorites();
@@ -1235,17 +1489,26 @@ public final class MainActivity extends Activity {
             }
         }
 
+        private boolean isBluetoothFocused() { return screen==2 && quick==BLUETOOTH_TILE; }
+
         private void settingsKey(int x,int y,boolean ok) {
-            if(y!=0) quick=clamp(quick+2*y,10);
-            if(x!=0 && quick==10) {
+            int slider = tiles.length;
+            if (y<0) {
+                if (quick==slider) quick=slider-1;
+                else if (quick>=2) quick-=2;
+            } else if (y>0 && quick<slider) {
+                quick = quick/2==(slider-1)/2 ? slider : Math.min(quick+2,slider-1);
+            }
+            if(x!=0 && quick==slider) {
                 audio.adjustStreamVolume(AudioManager.STREAM_MUSIC,x,0);
                 updateVolume();
             }
-            else if(x!=0) quick=(quick/2)*2+clamp(quick%2+x,1);
+            else if(x!=0) quick=Math.min((quick/2)*2+clamp(quick%2+x,1),slider-1);
             if(!ok) return;
             switch(quick) {
                 case 0: open(new Intent(Settings.ACTION_WIFI_SETTINGS)); break;
-                case 1:
+                case BLUETOOTH_TILE: pressBluetooth(); break;
+                case 2:
                     new AlertDialog.Builder(MainActivity.this).setTitle("Region")
                             .setSingleChoiceItems(regions,regionIndex,(dialog,i)-> {
                                 regionIndex=i;
@@ -1254,10 +1517,10 @@ public final class MainActivity extends Activity {
                                 invalidate();
                             }).show();
                     break;
-                case 2: open(new Intent(Settings.ACTION_LOCALE_SETTINGS)); break;
-                case 3: toggleAppearance(); break;
-                case 4: open(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)); break;
-                case 5:
+                case 3: open(new Intent(Settings.ACTION_LOCALE_SETTINGS)); break;
+                case 4: toggleAppearance(); break;
+                case 5: open(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)); break;
+                case 6:
                     new AlertDialog.Builder(MainActivity.this).setTitle("Screensaver")
                             .setItems(new String[]{"Preview clock", "System settings"}, (dialog, choice) -> {
                                 if (choice == 0) {
@@ -1266,11 +1529,11 @@ public final class MainActivity extends Activity {
                                 } else open(new Intent(Settings.ACTION_DREAM_SETTINGS));
                             }).show();
                     break;
-                case 6: editPlaylist(); break;
-                case 7: open(new Intent(Settings.ACTION_SOUND_SETTINGS)); break;
-                case 8: new AlertDialog.Builder(MainActivity.this).setTitle("Nava TV")
+                case 7: editPlaylist(); break;
+                case SOUND_TILE: open(new Intent(Settings.ACTION_SOUND_SETTINGS)); break;
+                case 9: new AlertDialog.Builder(MainActivity.this).setTitle("KndroidTV")
                         .setMessage("Version 1.2.1").setPositiveButton("OK",null).show(); break;
-                case 9: new AlertDialog.Builder(MainActivity.this).setTitle("Power")
+                case 10: new AlertDialog.Builder(MainActivity.this).setTitle("Power")
                         .setMessage("Use the power button on your TV remote.").setPositiveButton("OK",null).show(); break;
                 default: break;
             }
@@ -1298,8 +1561,35 @@ public final class MainActivity extends Activity {
     }
 
     @Override public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (confirmKey(keyCode) && home.tracksConfirm()) {
+            if (event.getRepeatCount() == 0) event.startTracking();
+            return true;
+        }
         if (home.handle(keyCode)) return true;
         return super.onKeyDown(keyCode,event);
+    }
+
+    @Override public boolean onKeyLongPress(int keyCode, KeyEvent event) {
+        if (confirmKey(keyCode)) {
+            if (home.isBluetoothFocused()) {
+                openBluetoothSettings();
+                return true;
+            }
+            if (home.isFavoriteFocused()) {
+                home.startArrange();
+                return true;
+            }
+        }
+        return super.onKeyLongPress(keyCode,event);
+    }
+
+    @Override public boolean onKeyUp(int keyCode, KeyEvent event) {
+        if (confirmKey(keyCode) && event.isTracking()) {
+            // Android cancels this release when onKeyLongPress handled the key.
+            if (!event.isCanceled() && home.tracksConfirm()) home.handle(keyCode);
+            return true;
+        }
+        return super.onKeyUp(keyCode,event);
     }
 
     @Override public void onBackPressed() { home.handle(KeyEvent.KEYCODE_BACK); }

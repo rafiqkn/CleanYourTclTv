@@ -18,6 +18,6 @@ mkdir -p build/classes build/dex
 "$jdk/jar" uf build/unsigned.apk -C build/dex classes.dex
 "$tools/zipalign" -f 4 build/unsigned.apk build/aligned.apk
 if [ ! -f build/nava.keystore ]; then
-  "$jdk/keytool" -genkeypair -keystore build/nava.keystore -storepass android -keypass android -alias nava -keyalg RSA -keysize 2048 -validity 10000 -dname 'CN=Nava TV'
+  "$jdk/keytool" -genkeypair -keystore build/nava.keystore -storepass android -keypass android -alias nava -keyalg RSA -keysize 2048 -validity 10000 -dname 'CN=KndroidTV'
 fi
-JAVA_HOME="$(dirname "$jdk")" "$tools/apksigner" sign --ks build/nava.keystore --ks-pass pass:android --out build/nava-tv.apk build/aligned.apk
+JAVA_HOME="$(dirname "$jdk")" "$tools/apksigner" sign --ks build/nava.keystore --ks-pass pass:android --out build/kndroidtv.apk build/aligned.apk
